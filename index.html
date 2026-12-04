@@ -51,7 +51,7 @@
   }
 
   * { box-sizing: border-box; }
-  html, body { margin: 0; }
+  html, body { margin: 0; overflow-x: hidden; }
   body {
     font-family: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background: var(--bg);
@@ -82,15 +82,15 @@
 
   /* hero rings */
   .rings {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
     margin-bottom: 14px;
   }
   .ring-card {
     background: var(--surface); border: 1px solid var(--line); border-radius: 22px;
-    padding: 22px 12px 18px; text-align: center; box-shadow: var(--shadow);
+    padding: 20px 8px 16px; text-align: center; box-shadow: var(--shadow); min-width: 0;
   }
-  .ring-wrap { position: relative; width: 132px; height: 132px; margin: 0 auto 10px; }
-  .ring-wrap svg { transform: rotate(-90deg); display: block; }
+  .ring-wrap { position: relative; width: 100%; max-width: 128px; aspect-ratio: 1 / 1; margin: 0 auto 10px; }
+  .ring-wrap svg { transform: rotate(-90deg); display: block; width: 100%; height: 100%; }
   .ring-center {
     position: absolute; inset: 0; display: grid; place-content: center; text-align: center;
   }
@@ -187,8 +187,17 @@
   .footnote { color: var(--text-faint); font-size: .78rem; text-align: center; margin-top: 22px; line-height: 1.6; }
 
   @media (max-width: 560px) {
-    .ring-wrap { width: 108px; height: 108px; }
-    .ring-score { font-size: 1.9rem; }
+    .wrap { padding: 22px 14px 70px; }
+    .rings { gap: 7px; }
+    .avg-strip { gap: 7px; }
+    .ring-card { padding: 16px 5px 13px; border-radius: 18px; }
+    .ring-wrap { max-width: 92px; }
+    .ring-score { font-size: 1.65rem; }
+    .ring-metric { font-size: .82rem; }
+    .ring-state { font-size: .72rem; }
+    .avg-card { padding: 12px 11px; border-radius: 14px; }
+    .avg-label { font-size: .72rem; }
+    .avg-val { font-size: 1.3rem; }
     .greet { font-size: 1.3rem; }
     th.hide-sm, td.hide-sm { display: none; }
   }
@@ -264,6 +273,7 @@
     <h2>History</h2>
     <p class="sub">Your logged days, newest first.</p>
     <div id="historyBox"></div>
+    <input type="file" id="importFile" accept="application/json,.json" hidden />
   </section>
 
   <div class="footnote">
@@ -310,25 +320,53 @@
   const sortedDates = () => Object.keys(entries).sort(); // ascending
 
   // ---------- storage ----------
+  // Prefer browser localStorage (works when hosted, e.g. GitHub Pages / home screen).
+  // Fall back to Claude's artifact storage when previewed in-chat, then to memory.
+  const store = (() => {
+    try {
+      const t = "__ringtest";
+      localStorage.setItem(t, "1");
+      localStorage.removeItem(t);
+      return {
+        get: (k) => { const v = localStorage.getItem(k); if (v === null) throw { code: "not_found" }; return { value: v }; },
+        set: (k, v) => { localStorage.setItem(k, v); return { value: v }; },
+        del: (k) => { localStorage.removeItem(k); return { deleted: true }; },
+      };
+    } catch (e) {
+      if (typeof window !== "undefined" && window.storage) {
+        return {
+          get: (k) => window.storage.get(k),
+          set: (k, v) => window.storage.set(k, v),
+          del: (k) => window.storage.delete(k),
+        };
+      }
+      const mem = {};
+      return {
+        get: (k) => { if (!(k in mem)) throw { code: "not_found" }; return { value: mem[k] }; },
+        set: (k, v) => { mem[k] = v; return { value: v }; },
+        del: (k) => { delete mem[k]; return { deleted: true }; },
+      };
+    }
+  })();
+
   async function load() {
     try {
-      const res = await window.storage.get(STORAGE_KEY);
+      const res = await store.get(STORAGE_KEY);
       entries = JSON.parse(res.value) || {};
     } catch (err) {
+      entries = {}; // no data yet is normal, not an error
       if (err && err.code === "read_failed") {
         canSave = false;
-        $("saveHint").textContent = "Couldn't read saved data, so saving is paused to avoid overwriting it. Reopen the dashboard to retry.";
+        $("saveHint").textContent = "Couldn't read saved data, so saving is paused to avoid overwriting it. Reload the page to retry.";
       }
-      entries = {};
     }
   }
   async function persist() {
     if (!canSave) return;
     try {
-      const res = await window.storage.set(STORAGE_KEY, JSON.stringify(entries));
-      if (!res) $("saveHint").textContent = "Save didn't go through. Try again.";
+      await store.set(STORAGE_KEY, JSON.stringify(entries));
     } catch (e) {
-      $("saveHint").textContent = "Save failed. Try again.";
+      $("saveHint").textContent = "Save failed — your browser may be blocking storage (e.g. Private Browsing).";
     }
   }
 
@@ -484,21 +522,38 @@
   }
 
   // ---------- history ----------
+  function dataToolsHTML(hasData) {
+    return `<div class="form-actions" style="flex-wrap:wrap">
+      <button class="btn btn-ghost" id="exportBtn">Export data</button>
+      <button class="btn btn-ghost" id="importBtn">Import data</button>
+      ${hasData ? `<button class="btn btn-ghost" id="clearAll">Clear all data</button>` : ""}
+    </div>`;
+  }
+
+  function wireDataTools() {
+    const ex = $("exportBtn"), im = $("importBtn"), cl = $("clearAll");
+    if (ex) ex.addEventListener("click", exportData);
+    if (im) im.addEventListener("click", () => $("importFile").click());
+    if (cl) cl.addEventListener("click", clearAll);
+  }
+
   function renderHistory() {
     const dates = sortedDates().reverse();
     const box = $("historyBox");
     if (!dates.length) {
       box.innerHTML = `
         <div class="empty-state">
-          <p>No days logged yet. Add today's scores above — or preview the dashboard with sample data.</p>
+          <p>No days logged yet. Add today's scores above, preview with sample data, or import a backup.</p>
           <button class="btn btn-ghost" id="seedBtn">See it with sample data</button>
-        </div>`;
+        </div>
+        ${dataToolsHTML(false)}`;
       $("seedBtn").addEventListener("click", seedSample);
+      wireDataTools();
       return;
     }
     const rows = dates.map((d) => {
       const e = entries[d];
-      const cell = (k, hex) => {
+      const cell = (k) => {
         const st = stateOf(e[k]);
         return `<td><span class="score-pill" style="color:${e[k] == null ? "var(--text-faint)" : st.color}">${e[k] ?? "—"}</span></td>`;
       };
@@ -514,11 +569,59 @@
     box.innerHTML = `<table>
       <thead><tr><th>Date</th><th>Sleep</th><th>Readiness</th><th>Activity</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table>
-      <div class="form-actions"><button class="btn btn-ghost" id="clearAll">Clear all data</button></div>`;
+      ${dataToolsHTML(true)}`;
 
     box.querySelectorAll(".edit").forEach((b) => b.addEventListener("click", () => editDay(b.dataset.date)));
     box.querySelectorAll(".del").forEach((b) => b.addEventListener("click", () => deleteDay(b.dataset.date)));
-    $("clearAll").addEventListener("click", clearAll);
+    wireDataTools();
+  }
+
+  // ---------- export / import ----------
+  function exportData() {
+    if (!sortedDates().length) { $("saveHint").textContent = "Nothing to export yet."; return; }
+    const payload = JSON.stringify({ app: "ring-dashboard", version: 1, exportedAt: new Date().toISOString(), entries }, null, 2);
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ring-data-${todayISO()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    $("saveHint").textContent = "Export saved. Keep the file somewhere safe.";
+  }
+
+  function importData(file) {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const data = JSON.parse(reader.result);
+        const incoming = (data && data.entries) ? data.entries : data;
+        if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) throw new Error("shape");
+        let count = 0;
+        for (const [date, v] of Object.entries(incoming)) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !v || typeof v !== "object") continue;
+          const clean = {};
+          ["sleep", "readiness", "activity"].forEach((k) => {
+            const n = v[k];
+            clean[k] = (typeof n === "number" && isFinite(n))
+              ? Math.max(0, Math.min(100, Math.round(n)))
+              : (entries[date]?.[k] ?? null);
+          });
+          entries[date] = clean;
+          count++;
+        }
+        if (!count) throw new Error("empty");
+        await persist();
+        $("saveHint").textContent = `Imported ${count} day${count === 1 ? "" : "s"}.`;
+        renderAll();
+      } catch (e) {
+        $("saveHint").textContent = "That file didn't look like a valid export.";
+      }
+    };
+    reader.onerror = () => { $("saveHint").textContent = "Couldn't read that file."; };
+    reader.readAsText(file);
   }
 
   // ---------- actions ----------
@@ -558,7 +661,7 @@
 
   async function clearAll() {
     entries = {};
-    try { await window.storage.delete(STORAGE_KEY); } catch (e) {}
+    try { await store.del(STORAGE_KEY); } catch (e) {}
     $("saveHint").textContent = "";
     renderAll();
   }
@@ -605,6 +708,11 @@
       ["inSleep", "inReadiness", "inActivity"].forEach((id) => ($(id).value = ""));
       $("inDate").value = todayISO();
       $("saveHint").textContent = "";
+    });
+    $("importFile").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) importData(f);
+      e.target.value = ""; // allow importing the same file again
     });
     applyStoredTheme();
     await load();
